@@ -160,6 +160,38 @@ def test_apply_stacks_without_the_tweak_vivaldi_8_3_dropped():
     assert final['2'] == 1 and final['101'] == 1
 
 
+# 別のウィンドウが表示しているワークスペースへ, ほかのウィンドウを指定して入れると Vivaldi 8.3 は断る
+FAKE_83_SHOWN = FAKE_83.replace(
+    "tabsPrivate: {move: async p => {",
+    "tabsPrivate: {move: async p => { if (p.workspaceId !== undefined && [...tabs.values()].some(t => t.active"
+    " && wsOf(t) === p.workspaceId && t.windowId !== p.windowId)) return {success: false, message: 'ambiguous windowId'};"
+    " if (p.windowId !== undefined) p.tabIds.forEach(id => { tabs.get(id).windowId = p.windowId; });",
+)
+FAKE_83_SHOWN += "log.wins = () => Object.fromEntries([...tabs.values()].map(t => [t.id, t.windowId]));\n"
+assert FAKE_83_SHOWN.count('ambiguous windowId') == 1
+
+# ウィンドウ 1 (一番多い) は 9 を表示中. ウィンドウ 2 はワークスペース A (1) を表示中
+SHOWN = [tab(1, 'https://shown.example/', active=True), tab(2, 'https://elsewhere.example/'),
+         tab(3, 'https://unrelated.example/'),
+         tab(4, 'https://in-a.example/', windowId=2, active=True, vivExtData=json.dumps({'workspaceId': 1})),
+         tab(5, 'https://also-in-a.example/', windowId=2, vivExtData=json.dumps({'workspaceId': 1}))]
+
+
+@pytest.mark.skipif(NODE is None, reason='node が見つからない')
+@pytest.mark.parametrize('stack', [None, 'S'])
+def test_apply_puts_tabs_into_the_window_showing_their_workspace(stack):
+    arr = {'workspaces': [{'name': 'A', 'items': [{'stack': stack, 'tabs': [
+        ['moved', 'https://elsewhere.example/'], ['new', 'https://new.example/'], ['there', 'https://also-in-a.example/']]}]}]}
+    src = FAKE_83_SHOWN.replace('log.final = () =>', 'log.final = () => ({ws: _final(), win: log.wins()}); const _final = () =>')
+    got = run(tabs=SHOWN, arr=arr, fake=src)
+    r, final = got['r'], got['log']['final']
+    assert r['failed'] == []
+    assert r['already'] == 1   # A を表示しているウィンドウで A にあるタブは動かさない
+    assert final['ws']['2'] == 1 and final['ws']['101'] == 1   # A の所属が付く
+    assert final['win']['2'] == 2 and final['win']['101'] == 2   # A を表示しているウィンドウへ置く
+    assert final['ws']['3'] == 9 and final['win']['3'] == 1
+
+
 # ウィンドウ 1: 最後に使ったが 1 枚だけ. ウィンドウ 2: 一番多い. ウィンドウ 3〜5, 7: 選ばれているタブ 1 枚ずつ. ウィンドウ 6: 2 枚
 STRAYS = [tab(1, 'https://here.example/', active=True),
           tab(2, 'https://main-a.example/', windowId=2, active=True), tab(3, 'https://main-b.example/', windowId=2),
