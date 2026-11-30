@@ -85,11 +85,19 @@ JS = r'''
     for (const id of tabIds) if (await wsOfTab(id) !== wsId) out.push(id);
     return out;
   };
+  // 別のウィンドウが表示しているワークスペースへは, ほかのウィンドウを指定すると ambiguous windowId で断られる.
+  // そのワークスペースのタブは, 表示しているウィンドウへ置く (適用先のウィンドウも表示していれば適用先)
+  const shownIn = new Map();
+  for (const t of before) if (t.active && t.ext.workspaceId !== undefined && !shownIn.has(t.ext.workspaceId)) shownIn.set(t.ext.workspaceId, t.windowId);
+  for (const t of before) if (t.active && t.windowId === win.id && t.ext.workspaceId !== undefined) shownIn.set(t.ext.workspaceId, win.id);
+  const winOf = wsId => shownIn.get(wsId) ?? win.id;
+  const moveInto = (tabIds, wsId) =>
+    vivaldi.tabsPrivate.move({tabIds, target: 'last', windowId: winOf(wsId), tweaks: ['do-not-reparent'], workspaceId: wsId});
   const setWorkspace = async (tabIds, wsId) => {
     let lost = await strays([].concat(tabIds), wsId);
     if (!lost.length) return;
     let r;
-    try { r = await vivaldi.tabsPrivate.move({tabIds: lost, target: 'last', windowId: win.id, tweaks: ['do-not-reparent'], workspaceId: wsId}); }
+    try { r = await moveInto(lost, wsId); }
     catch (e) { r = {success: false, message: String(e?.message || e)}; }
     // move の所属は少し遅れて vivExtData に出る. すぐ読むと付いていないように見え, そこで vivExtData を書くと
     // 古い vivExtData で move の所属を上書きして消してしまう. 出るまで待ってから, それでも無いときだけ書く
@@ -108,7 +116,7 @@ JS = r'''
   // 例外を投げるので, そのときだけ vivExtData で渡す. どちらでも, 作ったあとに setWorkspace で確かめる
   let viaExtData = false;
   const create = async (url, wsId) => {
-    const base = {windowId: win.id, url, active: false};
+    const base = {windowId: winOf(wsId), url, active: false};
     if (!viaExtData) {
       try { return await chrome.tabs.create({...base, workspaceId: wsId}); }
       catch (e) {
@@ -120,9 +128,9 @@ JS = r'''
   };
   // 適用先のウィンドウにあるタブを元のスタックから外して末尾へ置く. 残すと新しいスタックが元のスタックの続きになる.
   // vivExtData の group を消しても外れないので, 画面の「スタックから外す」と同じ move を使う
-  const unstack = async tabId => {
+  const unstack = async (tabId, wsId) => {
     if (extOf(await chrome.tabs.get(tabId)).group) {
-      await vivaldi.tabsPrivate.move({tabIds: [tabId], target: 'last', windowId: win.id, tweaks: ['ungroup']});
+      await vivaldi.tabsPrivate.move({tabIds: [tabId], target: 'last', windowId: winOf(wsId), tweaks: ['ungroup']});
     }
   };
 
@@ -147,7 +155,7 @@ JS = r'''
   // 同じ URL が何枚もあれば, 適用先のウィンドウで同じワークスペースに入っているものから引き取る
   const take = (url, wsId) => {
     const ts = pool.get(url) || [];
-    const k = Math.max(0, ts.findIndex(t => t.windowId === win.id && t.ext.workspaceId === wsId));
+    const k = Math.max(0, ts.findIndex(t => t.windowId === winOf(wsId) && t.ext.workspaceId === wsId));
     return ts.splice(k, 1)[0];
   };
 
@@ -164,9 +172,9 @@ JS = r'''
       opened++;
       return t;
     }
-    if (t.windowId === win.id && t.ext.workspaceId === wsId) { already++; return t; }
-    await chrome.tabs.move(t.id, {windowId: win.id, index: -1});
-    await unstack(t.id);
+    if (t.windowId === winOf(wsId) && t.ext.workspaceId === wsId) { already++; return t; }
+    await chrome.tabs.move(t.id, {windowId: winOf(wsId), index: -1});
+    await unstack(t.id, wsId);
     await setWorkspace(t.id, wsId);
     adopted++;
     return t;
@@ -182,11 +190,11 @@ JS = r'''
       return true;
     }
     // 元の場所のままのタブが前のスタックに入っていると, 新しいスタックがその続きになる
-    for (const t of tabs) await unstack(t.id);
+    for (const t of tabs) await unstack(t.id, wsId);
     // target-is-tab は Vivaldi 8.3 で無くなり, 渡すと tweaks の値の例外になる. 画面も target にタブの ext_id を渡して
     // do-not-reparent, on, create-group だけで作る. 古い版のために, 例外になったときだけ外す
     const move = async extra => {
-      const p = {tabIds: tabs.slice(1).map(t => t.id), target: exts[0].ext_id, windowId: win.id, ...extra};
+      const p = {tabIds: tabs.slice(1).map(t => t.id), target: exts[0].ext_id, windowId: winOf(wsId), ...extra};
       const base = ['do-not-reparent', 'on', 'create-group'];
       if (!targetIsTab) return vivaldi.tabsPrivate.move({...p, tweaks: base});
       try { return await vivaldi.tabsPrivate.move({...p, tweaks: ['target-is-tab', ...base]}); }
@@ -224,7 +232,7 @@ JS = r'''
       try {
         if (item.stack && tabs.length >= 2) await stack(tabs, wsId, item.stack);
         // 単独のタブが元の場所の前のスタックに入っていれば外す
-        else for (const t of tabs) await unstack(t.id);
+        else for (const t of tabs) await unstack(t.id, wsId);
       } catch (e) {
         failed.push(`${w.name}/${item.stack}: ${e.message || e}`);
       }
@@ -274,12 +282,15 @@ JS = r'''
     // ワークスペースの外を見ているときは, 案のタブ (どれもワークスペースに入る) を全部休止させる
     if (shown) active = shown.ext.workspaceId ?? 'none';
   } else if (first !== undefined && internals.act && internals.store) {
-    const idx = internals.store.getWorkspaces().findIndex(x => x.id === first);
-    internals.act.activateWorkspaceByIndex(win.id, idx);
+    // 別のウィンドウが表示しているワークスペースは, そのウィンドウにタブを置いたので切り替えない
     active = first;
-    switched = true;
-    // 切り替えた直後はそのワークスペースで前に開いていたタブが選ばれるので, 待ってから選び直す.
-    await sleep(500);
+    if (winOf(first) === win.id) {
+      const idx = internals.store.getWorkspaces().findIndex(x => x.id === first);
+      internals.act.activateWorkspaceByIndex(win.id, idx);
+      switched = true;
+      // 切り替えた直後はそのワークスペースで前に開いていたタブが選ばれるので, 待ってから選び直す.
+      await sleep(500);
+    }
     const top = placed.find(t => t.ws === first);
     if (top) await chrome.tabs.update(top.id, {active: true});
   }
