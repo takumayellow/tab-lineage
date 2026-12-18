@@ -140,14 +140,15 @@ JS = r'''
   // 残すとそのウィンドウがいつまでも残る. 何枚もあるウィンドウは, ほかのタブを移して 1 枚になってから次の回に移す
   // 入力しかけのタブ (keep) と, recentMs 以内に見たタブ (操作中に整理するとき) も同じ扱い. 見た時刻が取れなければ見たものとする.
   // 中を調べられなかったタブ (unsure) は移すが, 閉じず休止させない. 休止中のタブはページが無いので調べられないが, 失う入力も無い
-  const keep = new Set(opts.keep || []), unsure = new Set(opts.unsure || []);
+  // hold は利用者が手で置き直したタブの ID. 同じ URL のほかのタブは案のとおりに扱えるよう, URL でなく ID で見分ける
+  const keep = new Set(opts.keep || []), unsure = new Set(opts.unsure || []), hold = new Set(opts.hold || []);
   const doubtful = t => unsure.has(urlOf(t)) && !t.discarded;
   const recent = t => opts.recentMs > 0 && (t.lastAccessed === undefined || Date.now() - t.lastAccessed < opts.recentMs);
   const leftBehind = t => opts.staleMs > 0 && t.windowId !== focused.id && t.windowId !== win.id && counts.get(t.windowId) === 1 && !t.audible &&
     t.lastAccessed !== undefined && Date.now() - t.lastAccessed > opts.staleMs;
   const shownTab = t => opts.quiet && t.active && !leftBehind(t);
-  const stays = t => t.pinned || shownTab(t) || keep.has(urlOf(t)) || recent(t);
-  const guarded = before.filter(t => !t.pinned && !shownTab(t) && stays(t)).length;
+  const stays = t => t.pinned || shownTab(t) || keep.has(urlOf(t)) || recent(t) || hold.has(t.id);
+  const guarded = before.filter(t => !t.pinned && !shownTab(t) && !hold.has(t.id) && stays(t)).length;
   const doubted = before.filter(doubtful).length;
   const pinned = new Set(before.filter(stays).map(urlOf));
   const pool = new Map();
@@ -518,24 +519,25 @@ def form_state(port: int) -> dict[str, list[str]]:
 
 def expression(arr: dict, hibernate: bool = True, settle_ms: int = 4000, close: bool = False,
                quiet: bool = False, keep: list[str] = (), unsure: list[str] = (), recent_ms: int = 0,
-               stale_ms: int = 0) -> str:
+               stale_ms: int = 0, hold: list[int] = ()) -> str:
     """quiet: 選ばれているタブを動かさず, ワークスペースも切り替えない. タブの一番多いウィンドウへ集める (auto が使う).
     keep: 触らないタブの URL. unsure: 移すが閉じず休止させないタブの URL.
     recent_ms: これ以内に見たタブにも触らない (0 なら見ない).
-    stale_ms: quiet でも, 最後に使ったウィンドウの外でこれより前に見たきりの選ばれているタブは移す (0 なら移さない)."""
+    stale_ms: quiet でも, 最後に使ったウィンドウの外でこれより前に見たきりの選ばれているタブは移す (0 なら移さない).
+    hold: 移さず閉じないタブの ID (利用者が手で置き直したタブ)."""
     opts = {'hibernate': hibernate, 'settleMs': settle_ms, 'close': close, 'quiet': quiet,
-            'keep': list(keep), 'unsure': list(unsure), 'recentMs': recent_ms, 'staleMs': stale_ms}
+            'keep': list(keep), 'unsure': list(unsure), 'recentMs': recent_ms, 'staleMs': stale_ms, 'hold': list(hold)}
     # 既定の ensure_ascii で U+2028 なども ASCII のエスケープに直し, 式の中で文字列が切れないようにする
     return f'{JS}({json.dumps(arr)}, {json.dumps(opts)})'
 
 
 def apply(arr: dict, port: int = 9222, hibernate: bool = True, close: bool = False, quiet: bool = False,
-          recent_ms: int = 0, stale_ms: int = 0) -> dict:
+          recent_ms: int = 0, stale_ms: int = 0, hold: list[int] = ()) -> dict:
     """適用の直前に入力しかけのタブを調べ, それには触らない."""
     forms = form_state(port)
     res = evaluate(ui_page(port), expression(arr, hibernate, close=close, quiet=quiet, keep=forms['dirty'],
                                              unsure=forms['unknown'], recent_ms=recent_ms,
-                                             stale_ms=stale_ms))
+                                             stale_ms=stale_ms, hold=hold))
     return {**res, 'dirty': len(forms['dirty']), 'unknown': res.get('doubted', 0)}
 
 

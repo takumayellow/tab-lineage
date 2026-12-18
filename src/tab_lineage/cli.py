@@ -244,7 +244,7 @@ def apply_report(res: dict, close: bool) -> list[str]:
     if res.get('reordered'):
         lines.append('ワークスペースを並べ直した: ' + ', '.join(res['reordered']))
     if res['left']:
-        lines.append(f'閉じなかったタブ {len(res["left"])} 枚 (案に無い・固定した・移せなかったタブ):' if close else
+        lines.append(f'閉じなかったタブ {len(res["left"])} 枚 (案に無い・固定した・手で置き直した・移せなかったタブ):' if close else
                      f'残したタブ {len(res["left"])} 枚 (閉じるなら --close):')
         lines += [f'  {title}  {url}' for title, url in res['left']]
     return lines

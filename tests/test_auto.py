@@ -32,8 +32,10 @@ def live(monkeypatch):
     monkeypatch.setattr(auto, 'idle_seconds', lambda: 3600)
     monkeypatch.setattr(vivaldi, 'tabs', lambda port: calls.append(('tabs', port)) or TABS)
 
-    def apply(arr, port, close, quiet, recent_ms=0, stale_ms=0):
+    def apply(arr, port, close, quiet, recent_ms=0, stale_ms=0, hold=()):
         calls.append(('apply', port, close, quiet))
+        calls.append(('hold', list(hold)))
+        calls.append(('arr', arr))
         calls.append(('recent', recent_ms))
         calls.append(('stale', stale_ms))
         return RESULT
@@ -182,7 +184,7 @@ def test_run_remembers_the_tabs_after_apply_not_before(tmp_path, profile, live, 
 def test_run_does_not_remember_an_apply_that_placed_nothing(tmp_path, profile, live, monkeypatch):
     state = tmp_path / 'state'
     state.mkdir()
-    monkeypatch.setattr(vivaldi, 'apply', lambda arr, port, close, quiet, recent_ms=0, stale_ms=0: dict(
+    monkeypatch.setattr(vivaldi, 'apply', lambda arr, port, close, quiet, recent_ms=0, stale_ms=0, hold=(): dict(
         RESULT, adopted=0, failed=['pandas merge: 開けない']))
     with pytest.raises(RuntimeError, match='1 枚も置けなかった'):
         auto.run(state, 9242, profile)
@@ -429,3 +431,177 @@ def test_run_skips_refiling_without_a_backup_but_still_records_the_run(tmp_path,
     lines = auto.run(state, 9242, profile, refile=True)
     assert any(x.startswith('あとで読むを振り分けなかった') for x in lines)
     assert auto.load_state(state).get('fingerprint')
+
+
+def tab(i, url, ws=1, group='', pinned=False):
+    ext = {'workspaceId': ws, **({'group': group} if group else {})}
+    return {'id': i, 'window': 1, 'index': i, 'pinned': pinned, 'active': False, 'title': url,
+            'url': url, 'vivExtData': json.dumps(ext)}
+
+
+def placed(*tabs, held=()):
+    """前の整理の後に覚えた状態."""
+    return {'places': auto.places(list(tabs)), 'held': [[t['id'], auto._mark(t['url'])] for t in held]}
+
+
+A, B, C, D = (f'https://{x}.example/' for x in 'abcd')
+
+
+def test_places_records_workspace_and_stack_but_not_urls_or_pinned_tabs():
+    rows = auto.places([tab(1, A, ws=5, group='g'), tab(2, B, pinned=True), dict(tab(3, C), vivExtData='[1]')])
+    assert rows == [[1, auto._mark(A), 5, 'g'], [3, auto._mark(C), None, '']]
+
+
+def test_moved_by_hand_is_empty_without_a_record_or_when_nothing_moved():
+    tabs = [tab(1, A), tab(2, B, group='g'), tab(3, C, group='g')]
+    assert auto.moved_by_hand(tabs, {}) == []
+    assert auto.moved_by_hand(tabs, placed(*tabs)) == []
+
+
+def test_moved_by_hand_sees_a_tab_moved_to_another_workspace():
+    saved = placed(tab(1, A, ws=1), tab(2, B, ws=1))
+    assert auto.moved_by_hand([tab(1, A, ws=2), tab(2, B, ws=1)], saved) == [1]
+
+
+def test_moved_by_hand_sees_a_tab_moved_into_another_stack():
+    saved = placed(tab(1, A, group='g'), tab(2, B, group='g'), tab(3, C, group='h'), tab(4, D, group='h'))
+    now = [tab(1, A, group='g'), tab(2, B, group='g'), tab(3, C, group='g'), tab(4, D, group='h')]
+    assert auto.moved_by_hand(now, saved) == [3]
+    assert auto.moved_by_hand([tab(1, A, group='g'), tab(2, B, group='g'), tab(5, C, group='g')],
+                              placed(tab(1, A, group='g'), tab(2, B, group='g'), tab(5, C))) == [5]
+
+
+def test_moved_by_hand_sees_a_tab_taken_out_of_a_stack_or_a_stack_taken_apart():
+    stacked = placed(tab(1, A, group='g'), tab(2, B, group='g'), tab(3, C, group='g'))
+    assert auto.moved_by_hand([tab(1, A), tab(2, B, group='g'), tab(3, C, group='g')], stacked) == [1]
+    assert auto.moved_by_hand([tab(1, A), tab(2, B), tab(3, C)], stacked) == [1, 2, 3]
+
+
+def test_moved_by_hand_leaves_the_last_tab_of_a_two_tab_stack_alone():
+    saved = placed(tab(1, A, ws=1, group='g'), tab(2, B, ws=1, group='g'))
+    # 1 枚を別のワークスペースへ移すと, Vivaldi が残りの 1 枚のスタックを解く
+    assert auto.moved_by_hand([tab(1, A, ws=2), tab(2, B, ws=1)], saved) == [1]
+
+
+def test_moved_by_hand_ignores_a_stack_that_came_apart_because_tabs_were_closed():
+    saved = placed(tab(1, A, group='g'), tab(2, B, group='g'))
+    assert auto.moved_by_hand([tab(1, A)], saved) == []   # 1 枚になったスタックは Vivaldi が解く
+
+
+def test_moved_by_hand_ignores_new_tabs_and_new_duplicates():
+    saved = placed(tab(1, A, ws=1), tab(2, C, ws=1))
+    assert auto.moved_by_hand([tab(1, A, ws=1), tab(2, C, ws=1), tab(3, B, ws=2), tab(4, A, ws=2)], saved) == []
+    # 閉じたタブと同じ URL を別のワークスペースで開き直しても, 新しいタブなので手で動かしたことにしない
+    assert auto.moved_by_hand([tab(2, C, ws=1), tab(5, A, ws=2)], saved) == []
+    assert auto.moved_by_hand([tab(2, C, ws=1), tab(5, A, ws=2)], placed(tab(1, A), tab(2, C), held=[tab(1, A)])) == []
+
+
+def test_moved_by_hand_tolerates_a_broken_record():
+    saved = {'places': [[[1], 'x', 1, ''], [1, auto._mark(A), 1], 'x', [1, auto._mark(A), 1, '']],
+             'held': [[[1], 'x'], None]}
+    assert auto.moved_by_hand([tab(1, A, ws=2)], saved) == [1]
+
+
+def test_moved_by_hand_matches_by_url_after_a_restart():
+    saved = placed(tab(1, A, ws=1, group='g'), tab(2, B, ws=1, group='g'), tab(3, C, ws=1))
+    now = [tab(11, A, ws=1, group='g'), tab(12, B, ws=1, group='g'), tab(13, C, ws=2)]   # ID が振り直された
+    assert auto.moved_by_hand(now, saved) == [13]
+    # 同じ URL のタブが何枚もあれば, どれかと同じ場所にあれば手で動かしていない
+    saved = placed(tab(1, A, ws=1), tab(2, A, ws=2))
+    assert auto.moved_by_hand([tab(11, A, ws=2), tab(12, A, ws=3)], saved) == [12]
+
+
+def test_moved_by_hand_keeps_holding_while_the_tab_is_open():
+    t = tab(1, A, ws=2)
+    saved = placed(t, tab(2, B), held=[t])   # 前の回に手で動かしたと見て, そのまま覚えた
+    assert auto.moved_by_hand([t, tab(2, B)], saved) == [1]
+    assert auto.moved_by_hand([dict(t, id=11), tab(12, B)], saved) == [11]   # 起動し直しても
+    assert auto.moved_by_hand([tab(2, B)], saved) == []
+
+
+def test_moved_by_hand_after_a_restart_holds_only_the_held_tab_of_a_url():
+    h, d = tab(1, A, ws=2), tab(2, A, ws=1)
+    saved = placed(h, d, held=[h])
+    assert auto.moved_by_hand([tab(11, A, ws=2), tab(12, A, ws=1)], saved) == [11]
+    # 場所の記録が無い held (適用後のタブを読めなかった回) は URL だけで照らす
+    assert auto.moved_by_hand([tab(11, A, ws=2), tab(12, A, ws=1)], {'places': [], 'held': saved['held']}) == [11, 12]
+
+
+def test_without_drops_the_urls_and_whatever_becomes_empty():
+    arr = {'workspaces': [{'name': 'w1', 'emoji': '', 'items': [{'stack': None, 'tabs': [['a', A]]},
+                                                               {'stack': 's', 'tabs': [['b', B], ['c', C]]}]},
+                          {'name': 'w2', 'emoji': '', 'items': [{'stack': None, 'tabs': [['a', A]]}]}],
+           'order': ['w1', 'w2'],
+           'bookmarks': {'title': 'root', 'children': [{'title': 'f', 'children': [], 'links': [['a', A]]},
+                                                       {'title': 'g', 'children': [], 'links': [['d', D]]}],
+                         'links': [['a', A]]},
+           'close': [{'title': 'a', 'url': A, 'why': 'x'}, {'title': 'd', 'url': D, 'why': 'x'}]}
+    out = auto.arrange.validate(auto.without(arr, {A}))
+    assert out['workspaces'] == [{'name': 'w1', 'emoji': '', 'items': [{'stack': 's', 'tabs': [['b', B], ['c', C]]}]}]
+    assert out['order'] == ['w1', 'w2']   # 並びは変えない
+    assert out['bookmarks'] == {'title': 'root', 'children': [{'title': 'g', 'children': [], 'links': [['d', D]]}],
+                                'links': []}
+    assert out['close'] == [{'title': 'd', 'url': D, 'why': 'x'}]
+    assert auto.without(arr, set()) == arr
+
+
+def test_run_leaves_tabs_moved_by_hand_alone_and_remembers_them(tmp_path, profile, live, monkeypatch):
+    state = tmp_path / 'state'
+    state.mkdir()
+    moved = [dict(TABS[0], vivExtData='{"workspaceId": 6}')] + TABS[1:]   # 手で別のワークスペースへ移した
+    auto.save_state(state, {'fingerprint': 'old', **placed(*TABS)})
+    monkeypatch.setattr(vivaldi, 'tabs', lambda port: moved)
+    lines = auto.run(state, 9242, profile, close=True)
+    assert ('hold', [1]) in live
+    [arr] = [c[1] for c in live if c[0] == 'arr']
+    assert 'docs.example/merge' not in json.dumps(arr)   # 案から外し, 作り直さない
+    assert any('手で置き直したタブ 1 枚' in line for line in lines)
+    saved = auto.load_state(state)
+    assert saved['held'] == [[1, auto._mark(TABS[0]['url'])]]
+    assert [1, auto._mark(TABS[0]['url']), 6, ''] in saved['places'] and len(saved['places']) == 2
+
+
+def test_run_keeps_planning_other_tabs_with_the_same_url(tmp_path, profile, live, monkeypatch):
+    state = tmp_path / 'state'
+    state.mkdir()
+    moved = [dict(TABS[0], vivExtData='{"workspaceId": 6}')] + TABS[1:]
+    twin = dict(TABS[0], id=4, index=3)   # 同じ URL のもう 1 枚は動かしていない
+    auto.save_state(state, {'fingerprint': 'old', **placed(*TABS, twin)})
+    monkeypatch.setattr(vivaldi, 'tabs', lambda port: moved + [twin])
+    auto.run(state, 9242, profile)
+    assert ('hold', [1]) in live
+    [arr] = [c[1] for c in live if c[0] == 'arr']
+    assert 'docs.example/merge' in json.dumps(arr)
+
+
+def test_dry_run_reports_tabs_moved_by_hand_without_remembering(tmp_path, profile, live, monkeypatch):
+    state = tmp_path / 'state'
+    state.mkdir()
+    moved = [dict(TABS[0], vivExtData='{"workspaceId": 6}')] + TABS[1:]
+    before = {'fingerprint': 'old', **placed(*TABS)}
+    auto.save_state(state, before)
+    monkeypatch.setattr(vivaldi, 'tabs', lambda port: moved)
+    lines = auto.run(state, 9242, profile, dry_run=True)
+    assert any('手で置き直したタブ 1 枚' in line for line in lines)
+    [run] = (state / 'runs').iterdir()
+    assert 'docs.example/merge' not in (run / 'plan.json').read_text(encoding='utf-8')
+    assert auto.load_state(state) == before
+
+
+def test_run_forgets_places_when_it_cannot_read_the_tabs_after_apply(tmp_path, profile, live, monkeypatch):
+    state = tmp_path / 'state'
+    state.mkdir()
+    moved = [dict(TABS[0], vivExtData='{"workspaceId": 6}')] + TABS[1:]
+    auto.save_state(state, {'fingerprint': 'old', **placed(*TABS)})
+    seen = iter([moved])
+
+    def tabs(port):
+        try:
+            return next(seen)
+        except StopIteration:
+            raise SystemExit('ポートに繋がらない')
+    monkeypatch.setattr(vivaldi, 'tabs', tabs)
+    auto.run(state, 9242, profile)
+    saved = auto.load_state(state)
+    assert saved['places'] == []   # 適用の前の場所を覚えると, auto が移したタブを次の回に手で移したと見る
+    assert saved['held'] == [[1, auto._mark(TABS[0]['url'])]]
