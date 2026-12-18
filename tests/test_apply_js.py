@@ -93,10 +93,10 @@ ARR = {'workspaces': [{'name': 'A', 'items': [{'stack': None, 'tabs': [
 
 
 def run(recent_ms: int = 0, tabs: list[dict] = TABS, arr: dict = ARR, focused: int = 1, stale_ms: int = 0,
-        fake: str = FAKE) -> dict:
+        fake: str = FAKE, hold: list[int] = ()) -> dict:
     expr = vivaldi.expression(arr, settle_ms=0, close=True, quiet=True, keep=['https://form.example/'],
                               unsure=['https://frozen.example/', 'https://frozen-search.example/'], recent_ms=recent_ms,
-                              stale_ms=stale_ms)
+                              stale_ms=stale_ms, hold=hold)
     src = (f'const TABS = {json.dumps(tabs)};\nconst FOCUSED = {focused};\n'
            'TABS.forEach(t => { if (t.lastAccessed === "now") t.lastAccessed = Date.now() - 1000;'
            ' else if (t.lastAccessed === null) delete t.lastAccessed; });\n'
@@ -128,6 +128,20 @@ def test_apply_while_active_spares_recent_tabs_and_tabs_without_an_access_time()
     left = {u for _, u in busy['left']}
     assert {'https://recent.example/', 'https://noaccess.example/'} <= left
     assert busy['adopted'] == plain['adopted'] == 2   # ずっと前に見たタブは操作中でも移す
+
+
+@pytest.mark.skipif(NODE is None, reason='node が見つからない')
+def test_apply_leaves_held_tabs_alone_but_places_other_tabs_with_the_same_url():
+    tabs = TABS + [tab(10, 'https://plain.example/', vivExtData=json.dumps({'workspaceId': 7}))]
+    arr = dict(ARR, close=ARR['close'] + [{'url': 'https://plain.example/'}])
+    got = run(tabs=tabs, arr=arr, hold=[10])
+    log, r = got['log'], got['r']
+    assert 10 not in log['moved'] + log['removed'] + log['discarded']   # 手で置き直したタブは移さず閉じない
+    assert 7 in log['moved']   # 同じ URL のほかのタブは案のとおり
+    assert 'https://plain.example/' not in log['created']
+    assert r['guarded'] == 1   # 触らなかった数 (入力しかけ) には数えない
+    held = run(tabs=[t for t in tabs if t['id'] != 7], arr=ARR, hold=[10])
+    assert held['r']['kept'] == 2 and 'https://plain.example/' not in held['log']['created']   # 開き直さない
 
 
 MOVES = [tab(1, 'https://shown.example/', active=True), tab(2, 'https://elsewhere.example/'),

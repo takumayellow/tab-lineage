@@ -6,6 +6,7 @@
      そのときは idle 分以内に見たタブに触らない
   2. Vivaldi がデバッグのポートを開いている
   3. 前の整理のあと, 開いているタブの URL が変わった. 手でタブを並べ替えただけなら整理し直さない
+前の整理のあと手で別のワークスペースやスタックへ移したタブは, 開いている間は動かさず閉じない (moved_by_hand).
 適用は quiet で行う. 各ウィンドウで選ばれているタブと固定したタブは動かさず, ワークスペースも切り替えない.
 ただし最後に使ったウィンドウの外で STALE_HOURS 時間より前に見たきりのタブは, タブの一番多いウィンドウへ集める.
 入力しかけのページは閉じも休止もしない (vivaldi.apply).
@@ -21,6 +22,8 @@ import os
 import pathlib
 import shutil
 import sys
+from collections import defaultdict
+from typing import NamedTuple
 
 from . import arrange, config, plan, session, snapshot, vivaldi
 
@@ -86,15 +89,115 @@ def minutes_since(saved: dict) -> float | None:
         return None
 
 
+def _ext(t: dict) -> dict:
+    try:
+        ext = json.loads(t.get('vivExtData') or '{}')
+    except (TypeError, ValueError):
+        return {}
+    return ext if isinstance(ext, dict) else {}
+
+
 def to_tabs(tabs: list[dict]) -> list[session.Tab]:
-    def ext(t):
-        try:
-            return json.loads(t.get('vivExtData') or '{}')
-        except ValueError:
-            return {}
     return [session.Tab(t['id'], t.get('url') or '', t.get('title') or '', window=t.get('window', 0),
-                        index=t.get('index', -1), ext=ext(t))
+                        index=t.get('index', -1), ext=_ext(t))
             for t in sorted(tabs, key=lambda t: (t.get('window', 0), t.get('index', -1)))]
+
+
+def places(tabs: list[dict]) -> list[list]:
+    """固定していないタブの [ID, URL のハッシュ, ワークスペース, スタック]. 次の回に, 手で置き直したかを見分ける."""
+    return [[t['id'], _mark(t.get('url') or ''), _ext(t).get('workspaceId'), _ext(t).get('group') or '']
+            for t in tabs if not t.get('pinned')]
+
+
+def _ok(row, n: int) -> bool:
+    """state.json の places / held の 1 行が使える形か. 手で壊れた state.json でも止まらないようにする."""
+    return (isinstance(row, list) and len(row) == n and isinstance(row[0], int) and isinstance(row[1], str)
+            and (n < 4 or isinstance(row[3], str)))
+
+
+class Place(NamedTuple):
+    id: int
+    mark: str
+    ws: object   # ワークスペースの ID. 属していなければ None
+    stack: str   # スタックの ID. 入っていなければ ''
+
+
+def moved_by_hand(tabs: list[dict], saved: dict) -> list[int]:
+    """前の整理のあと利用者が手で別のワークスペースかスタックへ移したタブの ID.
+    前の回にそう見たタブ (held) も, 開いている間は含め続ける.
+    タブは ID で照らし, 記録に無い ID のタブ (新しく開いたタブ) は照らさない. 記録した ID のタブが 1 枚も無ければ,
+    Vivaldi を起動し直して ID が振り直されたので URL のハッシュで照らす (ワークスペースとスタックの ID は変わらない)."""
+    rows = [Place(*r) for r in saved.get('places') or () if _ok(r, 4)]
+    held = [h for h in saved.get('held') or () if _ok(h, 2)]
+    now = [(t['id'], _mark(t.get('url') or ''), _ext(t)) for t in tabs if not t.get('pinned')]
+    restarted = not {tab_id for tab_id, _, _ in now} & ({r.id for r in rows} | {h[0] for h in held})
+
+    def key(tab_id: int, mark: str):
+        return mark if restarted else tab_id
+
+    recorded = defaultdict(list)
+    for r in rows:
+        recorded[key(r.id, r.mark)].append(r)
+    # 起動し直した後は held を URL で照らすので, 同じ URL の hold していないタブと見分けるため, held のタブを記録した場所も見る.
+    # 場所の記録が無い held (適用後のタブを読めなかった回) は URL だけで照らす
+    at = {r.id: (r.ws, r.stack) for r in rows}
+    holding = defaultdict(list)   # 照らす鍵 -> held のタブを記録した場所. None はどこでもよい
+    for tab_id, mark in held:
+        holding[key(tab_id, mark)].append(at.get(tab_id) if restarted else None)
+    where = defaultdict(list)   # 照らす鍵 -> 今の (ワークスペース, スタック)
+    for tab_id, mark, ext in now:
+        where[key(tab_id, mark)].append((ext.get('workspaceId'), ext.get('group') or ''))
+    stacks_now = {stack for places_ in where.values() for _, stack in places_ if stack}
+
+    def taken_apart(stack: str) -> bool:
+        """記録したスタックを利用者が崩したか. スタックが残っていれば, そこから抜き出した.
+        残っていなければ, 記録した 2 枚以上が同じワークスペースにスタックなしでいれば, スタックを解いた.
+        閉じたり別のワークスペースへ移したりして 1 枚になったスタックは Vivaldi が解くので, 残った 1 枚は動かしていない.
+        同じワークスペースの中で 1 枚を残して抜き出したときも, 解いたときと見分けが付かないので残りの 1 枚まで含む
+        (今の場所のまま動かさない側に倒れる)."""
+        if stack in stacks_now:
+            return True
+        loose = [r for r in rows if r.stack == stack and (r.ws, '') in where.get(key(r.id, r.mark), ())]
+        return len(loose) >= 2
+
+    def differs(r: Place, ws, stack: str) -> bool:
+        if r.ws != ws:
+            return True
+        if stack:
+            return stack != r.stack
+        return bool(r.stack) and taken_apart(r.stack)
+
+    out = []
+    for tab_id, mark, ext in now:
+        k = key(tab_id, mark)
+        ws, stack = ext.get('workspaceId'), ext.get('group') or ''
+        held_here = any(p is None or p == (ws, stack) for p in holding.get(k, ()))
+        if held_here or (recorded.get(k) and all(differs(r, ws, stack) for r in recorded[k])):
+            out.append(tab_id)
+    return out
+
+
+def without(arr: dict, urls: set[str]) -> dict:
+    """案から urls を外す. 空になった項目・ワークスペース・ブックマークのフォルダも外す.
+    order はそのまま残す (案に無いワークスペースの並びにも使う)."""
+    def links(xs):
+        return [x for x in xs if x[1] not in urls]
+
+    def folder(node: dict, root: bool) -> dict | None:
+        kids = [k for k in (folder(c, False) for c in node.get('children') or ()) if k]
+        out = {**node, 'children': kids, 'links': links(node.get('links') or ())}
+        return out if root or out['children'] or out['links'] else None
+
+    spaces = []
+    for w in arr['workspaces']:
+        items = [{**it, 'tabs': links(it['tabs'])} for it in w['items']]
+        items = [it for it in items if it['tabs']]
+        if items:
+            spaces.append({**w, 'items': items})
+    out = {**arr, 'workspaces': spaces, 'close': [c for c in arr.get('close') or () if c['url'] not in urls]}
+    if arr.get('bookmarks') is not None:
+        out['bookmarks'] = folder(arr['bookmarks'], True)
+    return out
 
 
 def load_state(state: pathlib.Path) -> dict:
@@ -168,6 +271,7 @@ def run(state: pathlib.Path, port: int, profile: pathlib.Path, config_path: str 
     """1 回分. 報告の行を返す. 条件がそろわなければ Skip."""
     from .cli import apply_report
     tabs, fp, busy = check(state, port, idle_min, force, busy_tabs, busy_interval)
+    hold = moved_by_hand(tabs, load_state(state))
     run_dir = state / 'runs' / f'{dt.datetime.now():%Y%m%d-%H%M%S}'
     try:
         run_dir.mkdir(parents=True)
@@ -178,14 +282,22 @@ def run(state: pathlib.Path, port: int, profile: pathlib.Path, config_path: str 
         arr, judge_line = make_plan(history, tabs, config_path, labels_path, state)
     finally:
         history.unlink(missing_ok=True)   # 大きい. 案と控えがあれば足りる
+    # その URL のタブが全部手で置き直したものなら, 案に載せない (開き直さず, ブックマークにも入れない).
+    # 同じ URL のほかのタブは案のとおりに置く
+    held_urls = {t.get('url') or '' for t in tabs if t['id'] in hold}
+    held_urls -= {t.get('url') or '' for t in tabs if not t.get('pinned') and t['id'] not in hold}
+    if held_urls:
+        arr = without(arr, held_urls)
     (run_dir / 'plan.json').write_text(json.dumps(arr, ensure_ascii=False, indent=1), encoding='utf-8')
     (run_dir / 'before.json').write_text(json.dumps(tabs, ensure_ascii=False, indent=1), encoding='utf-8')
     lines = ([f'操作中なので, {idle_min:g} 分以内に見たタブには触らない'] if busy else []) + ([judge_line] if judge_line else [])
+    if hold:
+        lines.append(f'手で置き直したタブ {len(hold)} 枚は動かさない')
     lines.append(arrange.outline(arr))
     if dry_run:
         return lines
     res = vivaldi.apply(arr, port=port, close=close, quiet=True, recent_ms=int(idle_min * 60_000) if busy else 0,
-                        stale_ms=STALE_HOURS * 3_600_000)
+                        stale_ms=STALE_HOURS * 3_600_000, hold=hold)
     lines += apply_report(res, close)
     if res['failed'] and not (res['adopted'] or res['already'] or res['made']):
         # 1 枚も置けなかった. 済んだことにせず, 次の回にやり直す
@@ -207,8 +319,14 @@ def run(state: pathlib.Path, port: int, profile: pathlib.Path, config_path: str 
         after = vivaldi.tabs(port)
     except (Exception, SystemExit) as e:   # 読めなければ前の値で覚える. 次の回にもう一度整理するだけで済む
         lines.append(f'適用の後のタブを読めなかった: {e}')
-        after = tabs
-    save_state(state, {'fingerprint': fingerprint(after), 'urls': url_marks(after),
+        after = None
+    # 置いた後の場所も覚える. 次の回にこれと違えば, 利用者が手で置き直したタブとして動かさない.
+    # 読めなければ場所は覚えない. 適用の前の場所を覚えると, 次の回に auto が移したタブを手で移したと見てしまう
+    # (手で置き直したタブは適用で動かないので, それだけは適用の前のタブから覚える)
+    held_ids, last = set(hold), tabs if after is None else after
+    save_state(state, {'fingerprint': fingerprint(last), 'urls': url_marks(last),
+                       'places': [] if after is None else places(after),
+                       'held': [[t['id'], _mark(t.get('url') or '')] for t in last if t['id'] in held_ids],
                        'applied': dt.datetime.now().isoformat(timespec='seconds'), 'run': run_dir.name})
     return lines
 
