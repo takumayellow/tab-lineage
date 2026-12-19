@@ -99,6 +99,17 @@ def test_local_files_are_matched_by_their_decoded_file_name():
     assert cfg.workspace_of('file:///C:/' + quote('情報工学実験') + '/memo.pdf') is None   # フォルダは見ない
 
 
+def test_local_files_are_matched_by_their_folder_with_a_full_path_glob():
+    from urllib.parse import quote
+    cfg = episodes.EpisodeConfig(workspaces=(episodes.WorkspaceRule('仕事', ('file:///*/kit/*',), None),
+                                             episodes.WorkspaceRule('大学', ('file:/index.html',), None)))
+    assert cfg.workspace_of('file:///C:/dev/kit/prs/a/index.html') == '仕事'
+    assert cfg.workspace_of('file:///C:/' + quote('ノート') + '/index.html') == '大学'
+    nfd = quote(unicodedata.normalize('NFD', 'ガイド'))
+    cfg = episodes.EpisodeConfig(workspaces=(episodes.WorkspaceRule('仕事', ('file:///*/ガイド/*',), None),))
+    assert cfg.workspace_of(f'file:///C:/{nfd}/usage.html') == '仕事'
+
+
 def test_title_rules_do_not_see_the_titles_of_masked_pages():
     cfg = config._merge(config.default(), {'workspace': [{'name': '大学', 'title': '実験'}],
                                            'privacy': {'mask': {'chat.example/*': 'Chat'}}})
