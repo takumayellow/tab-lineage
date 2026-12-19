@@ -15,9 +15,10 @@ theta = 0.12
 # ワークスペース. 'host/path' の glob か題名の正規表現 (title, 大文字小文字を区別しない) に当たった訪問を振り分け,
 # 回とスレッドには多数決で付ける. 上から順に照合する. 順を変えるために同じ名前を 2 回書いてもよい.
 # 伏せるページ ([privacy.mask]) の題名は伏せたあとの名前なので, 題名の規則には当たらない.
+# 手元のファイルは 'file:/<ファイル名>' のほか 'file:///<フルパス>' にも glob を当てる. 題名の正規表現はフォルダを見ない.
 [[workspace]]
 name = "仕事"
-match = ["github.com/my-org/*", "*.atlassian.net/*", "docs.google.com/*"]
+match = ["github.com/my-org/*", "*.atlassian.net/*", "docs.google.com/*", "file:///*/work-notes/*"]
 
 [[workspace]]
 name = "大学"

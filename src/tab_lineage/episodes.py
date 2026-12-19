@@ -20,7 +20,7 @@ import zoneinfo
 from collections import Counter
 from dataclasses import dataclass, replace
 from typing import NamedTuple
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from .histdb import US, unix_s
 from .lineage import Graph, Node
@@ -73,11 +73,15 @@ class EpisodeConfig:
         """上から順に, URL の glob か題名の正規表現に当たった最初のワークスペース.
 
         手元のファイルは題名が伏せられるので, 復号したファイル名 (濁点を合成した形) にも glob と正規表現を当てる.
+        glob は 'file:///<フルパス>' (復号した形) にも当てるので, 'file:///*/<フォルダ>/*' でフォルダごと振り分けられる.
+        正規表現はフォルダを見ない. パスは照らすだけで, どこにも残さない.
         """
         keys, texts = [site_key(url)], [title]
         if keys[0].startswith('file:/'):
             keys.append(unicodedata.normalize('NFC', unquote(keys[0])))
             texts.append(keys[-1][len('file:/'):])
+            if (s := urlsplit(url)).scheme == 'file':
+                keys.append(unicodedata.normalize('NFC', unquote(f'file://{s.netloc}{s.path}')))
         for rule in self.workspaces:
             if (any(fnmatch.fnmatchcase(k, p) for k in keys for p in rule.match)
                     or (rule.title and any(rule.title.search(t) for t in texts if t))):
